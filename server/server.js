@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { preparePhoto } from './photos.js';
@@ -14,6 +15,7 @@ import { openPostStore } from './post-store.js';
 import { createVideoProcessor, sniffVideo } from './videos.js';
 import { openLoveStore, memberKey, visitorKey } from './loves.js';
 import { openDraftStore, draftScope } from './drafts.js';
+import { chooseEncoding, createCompressor, etagFor, isFresh } from './static-cache.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SITE_DIR = path.resolve(process.env.SITE_DIR || path.join(HERE, '..'));
@@ -225,19 +227,21 @@ async function readMultipart(req) {
   if (!/^multipart\/form-data\b/i.test(req.headers['content-type'] || '')) fail(415, 'Expected a post with text and media.');
   const tooLarge = () => { req.resume(); fail(413, `Upload is over ${MAX_UPLOAD / 1048576} MB.`); };
   if (Number(req.headers['content-length'] || 0) > MAX_UPLOAD) tooLarge();
-  const chunks = [];
-  let size = 0;
-  // Count actual bytes as well as Content-Length, including chunked requests.
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    size += chunk.length;
-    if (size > MAX_UPLOAD) tooLarge();
-    chunks.push(chunk);
+  let size = 0, refused = null;
+  // Count actual bytes as well as Content-Length, including chunked requests. The
+  // body goes to the parser as it arrives: collecting it here first kept two more
+  // copies of every upload in memory.
+  async function* counted() {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      size += chunk.length;
+      if (size > MAX_UPLOAD) { try { tooLarge(); } catch (error) { refused = error; throw error; } }
+      yield chunk;
+    }
   }
-  let form;
   try {
-    form = await new Request('http://local', { method: 'POST', headers: { 'content-type': req.headers['content-type'] }, body: Buffer.concat(chunks) }).formData();
-  } catch { fail(400, 'Could not read the upload.'); }
-  return form;
+    return await new Request('http://local', { method: 'POST', duplex: 'half', headers: { 'content-type': req.headers['content-type'] },
+      body: Readable.toWeb(Readable.from(counted(), { objectMode: false })) }).formData();
+  } catch { throw refused || new HttpError(400, 'Could not read the upload.'); }
 }
 async function readForm(req) {
   const form = await readMultipart(req);
@@ -701,6 +705,7 @@ function resolveStatic(urlPath) {
   return path.join(SITE_DIR, clean);
 }
 
+const compressor = createCompressor();
 async function serveStatic(req, res, urlPath) {
   let file = resolveStatic(urlPath);
   if (!file) return send(res, 404, 'Not found');
@@ -729,7 +734,17 @@ async function serveStatic(req, res, urlPath) {
     'Content-Type': MIME[ext] || 'application/octet-stream',
     'Cache-Control': fresh ? 'no-cache' : file.startsWith(MEDIA_DIR) ? 'private, max-age=31536000, immutable' : 'public, max-age=604800',
     'Last-Modified': stat.mtime.toUTCString(),
+    ETag: etagFor(stat),
   };
+  const compressible = compressor.applies(file, stat.size);
+  if (compressible) headers.Vary = 'Accept-Encoding';
+  if (isFresh(req.headers, headers.ETag, stat.mtime)) { res.writeHead(304, headers); return res.end(); }
+  const encoding = compressible && !req.headers.range ? chooseEncoding(req.headers['accept-encoding']) : null;
+  if (encoding) {
+    const body = await compressor.get(file, headers.ETag, encoding);
+    res.writeHead(200, { ...headers, 'Content-Encoding': encoding, 'Content-Length': body.length });
+    return res.end(req.method === 'HEAD' ? undefined : body);
+  }
 
   return streamFile(req, res, file, stat.size, headers);
 }
@@ -797,9 +812,12 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(self)');
   res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
   res.setHeader('X-Frame-Options', 'DENY');
-  const url = new URL(req.url.replace(/^\/+/, '/'), 'http://local');
-  const { pathname } = url;
   try {
+    // Inside the try: a request target the URL parser rejects is the client's error.
+    // Thrown outside it, the rejection was unhandled and stopped the whole server.
+    let url;
+    try { url = new URL(req.url.replace(/^\/+/, '/'), 'http://local'); } catch { fail(400, 'Invalid request target.'); }
+    const { pathname } = url;
     if (pathname === '/healthz') return send(res, 200, 'ok');
     if (await humanAuth.handle(req, res, pathname)) return;
     if (await handleAgent(req, res, pathname, url.search)) return;
